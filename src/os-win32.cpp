@@ -226,6 +226,41 @@ std::string GetModuleName(const void *address) {
   }
 }
 
+std::string DescribeCodeAddress(uintptr_t address) {
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (VirtualQuery(reinterpret_cast<const void *>(address), &mbi, sizeof(mbi)) == 0 ||
+      mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE) {
+    return {};
+  }
+  const DWORD executable_mask =
+      PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  if ((mbi.Protect & executable_mask) == 0) {
+    return {};
+  }
+  std::string name = GetModuleName(reinterpret_cast<const void *>(address));
+  if (name.empty()) {
+    return {};
+  }
+  const std::size_t slash = name.find_last_of("\\/");
+  if (slash != std::string::npos) {
+    name.erase(0, slash + 1);
+  }
+  char offset[32] = {};
+  std::snprintf(offset, sizeof(offset), "+0x%llx",
+                static_cast<unsigned long long>(
+                    address - reinterpret_cast<uintptr_t>(mbi.AllocationBase)));
+  return name + offset;
+}
+
+bool RunProtected(void (*fn)(void *), void *arg) {
+  __try {
+    fn(arg);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
 bool ReadMemorySafe(const void *src, void *dst, std::size_t size) {
   if (src == nullptr || dst == nullptr || size == 0) {
     return false;
@@ -266,6 +301,7 @@ namespace {
 CrashHandler g_crash_handler = nullptr;
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_except_handler = nullptr;
 std::atomic<bool> g_in_crash_filter{false};
+std::atomic<DWORD> g_crash_filter_thread{0};
 
 DWORD WINAPI StackOverflowCrashWorker(LPVOID param) {
   const auto *ctx = static_cast<const Context *>(param);
@@ -279,8 +315,16 @@ LONG WINAPI ExceptionFilter(LPEXCEPTION_POINTERS exception) {
   // Prevent infinite recursive crash loops if a secondary fault occurs while
   // inspecting corrupted heap/stack state inside DbgHelp or WinHTTP.
   if (g_in_crash_filter.exchange(true, std::memory_order_acq_rel)) {
+    // Another thread crashed first and is still writing its report. Ending the process
+    // now would lose it, so wait for up to 5 seconds.
+    if (g_crash_filter_thread.load(std::memory_order_acquire) != ::GetCurrentThreadId()) {
+      for (int i = 0; i < 500 && g_in_crash_filter.load(std::memory_order_acquire); ++i) {
+        ::Sleep(10);
+      }
+    }
     return EXCEPTION_CONTINUE_SEARCH;
   }
+  g_crash_filter_thread.store(::GetCurrentThreadId(), std::memory_order_release);
 
   if (g_crash_handler != nullptr && exception != nullptr) {
     uint64_t fault_tid = CurrentThreadId();

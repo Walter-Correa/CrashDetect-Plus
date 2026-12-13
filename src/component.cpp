@@ -184,8 +184,15 @@ class CrashDetectPlusComponent final : public IComponent, public PawnEventHandle
       void *amx_exec_fn = pawn_->getAmxFunctions()[kAmxFuncExecIndex];
       void *existing_dst = subhook::ReadHookDst(amx_exec_fn);
       if (existing_dst == nullptr) {
-        if (!exec_hook_.Install(amx_exec_fn,
+        // Never removed nor freed: open.mp runs OnGameModeExit and OnFilterScriptExit
+        // while it frees the Pawn component, before or after this one. On Linux the code
+        // of the scripts was prepared for the amx_Exec of this library (computed goto),
+        // so the original amx_Exec would crash there. Both libraries stay loaded until
+        // the process ends.
+        auto *exec_hook = new subhook::Hook;
+        if (!exec_hook->Install(amx_exec_fn,
                                 reinterpret_cast<void *>(&CrashDetect::GlobalExec))) {
+          delete exec_hook;
           if (core_ != nullptr) {
             core_->logLnU8(LogLevel::Error,
                            "[CrashDetect Plus] Failed to hook open.mp amx_Exec!");
@@ -238,11 +245,8 @@ class CrashDetectPlusComponent final : public IComponent, public PawnEventHandle
   }
 
   void onFree(IComponent *component) override {
-    if (component == pawn_ && pawn_ != nullptr) {
-      pawn_->getEventDispatcher().removeEventHandler(this);
-      if (exec_hook_.IsInstalled()) {
-        exec_hook_.Remove();
-      }
+    // The event handler stays: the Pawn component still sends onAmxUnload after this.
+    if (component == pawn_) {
       pawn_ = nullptr;
     }
   }
@@ -257,9 +261,6 @@ class CrashDetectPlusComponent final : public IComponent, public PawnEventHandle
     os::SetCrashHandler(nullptr);
     CrashDetect::RemoveFileHooks();
     CrashDetect::SetComponentActive(false);
-    if (exec_hook_.IsInstalled()) {
-      exec_hook_.Remove();
-    }
     SetLogPrintfSink(nullptr);
     g_omp_core = nullptr;
     delete this;
@@ -270,7 +271,6 @@ class CrashDetectPlusComponent final : public IComponent, public PawnEventHandle
  private:
   ICore *core_ = nullptr;
   IPawnComponent *pawn_ = nullptr;
-  subhook::Hook exec_hook_;
 };
 
 } // namespace

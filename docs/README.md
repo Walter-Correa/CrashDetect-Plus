@@ -1,6 +1,6 @@
 # CrashDetect Plus — Technical Documentation Hub
 
-Welcome to the official documentation for **CrashDetect Plus (`v1.0.0`)**.
+Welcome to the official documentation for **CrashDetect Plus (`v1.0.1`)**.
 
 ## Guides & References
 

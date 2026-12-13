@@ -30,7 +30,7 @@ CrashDetect Plus is designed so that **any server owner, even beginners, can imm
 3. Start `omp-server`. *(open.mp automatically discovers and loads components from the `components/` folder without needing any changes in `config.json`).*
 4. Verify the startup banner in your console:
    ```text
-   CrashDetect Plus component v1.0.0 initialized (zero-overhead fast mode)
+   CrashDetect Plus component v1.0.1 initialized (zero-overhead fast mode)
    ```
 
 ---

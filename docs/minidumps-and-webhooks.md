@@ -29,18 +29,27 @@ During a crash or `PrintNativeBacktrace()`, CrashDetect Plus unwinds the native 
 - **Linux (`dladdr` + `abi::__cxa_demangle` + POSIX `SA_SIGINFO`)**:
   - Intercepts `SIGSEGV`, `SIGABRT`, `SIGFPE`, `SIGILL`, and `SIGBUS` with human-readable subcode descriptions (e.g., `SEGV_MAPERR` vs `SEGV_ACCERR`, `FPE_INTDIV`).
   - Demangles Itanium C++ ABI mangled symbols (`_ZN...`) into readable C++ function names via `abi::__cxa_demangle`.
+  - Ends the server if the report takes more than 15 seconds, because a crash inside the memory allocator can leave it locked.
+
+### Reading the Location of a Crash
+
+- **`Fault location`**: the module and offset of the instruction that crashed, such as `streamer.so+0x3a1c0`. It is enough to find the function when the module has no symbols.
+- **`(outside the code of every loaded module)`**: the program jumped to an invalid address. The module that did it is usually one of the first lines of **`Possible callers`**, a list of the code addresses found in the stack of the thread. Older calls can leave addresses there, so not every line is part of the crash.
+- **`Native backtrace: not available`**: the stack of the thread was damaged or could not be followed. The rest of the report is still saved.
 
 ### Sample Crash Log Output
 
 ```text
 [debug] Server crashed while executing gamemode.amx
+[debug] Crash reason: EXCEPTION_ACCESS_VIOLATION (0xC0000005) reading address 0x00000010 at 0x7A12148B
+[debug] Fault location: 0x7A12148B in broken_plugin.dll+0x148b
 [debug] AMX backtrace:
 [debug] #0 native BrokenPluginNative () in broken_plugin.dll
 [debug] #1 000014a8 in DamageVehicle (vehicleid=12, Float:amount=250.00000) at combat.pwn:142
 [debug] #2 000009c0 in public OnPlayerWeaponShot (playerid=0, weaponid=31, hittype=2, hitid=12) at main.pwn:88
 [debug] Native backtrace:
-[debug] #0 00007ff9a120148b in BrokenPlugin::ApplyDamage+0x3b (d:\plugins\broken_plugin\damage.cpp:64) in broken_plugin.dll
-[debug] #1 00007ff9a1201120 in n_BrokenPluginNative+0x40 (d:\plugins\broken_plugin\natives.cpp:29) in broken_plugin.dll
+[debug] #0 7a12148b in BrokenPlugin::ApplyDamage+0x3b (d:\plugins\broken_plugin\damage.cpp:64) in broken_plugin.dll
+[debug] #1 7a121120 in n_BrokenPluginNative+0x40 (d:\plugins\broken_plugin\natives.cpp:29) in broken_plugin.dll
 [debug] Minidump saved to: crashdumps/crashdetect-20261107-161502-8412.dmp
 ```
 

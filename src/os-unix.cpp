@@ -35,7 +35,9 @@
 #include <vector>
 
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <link.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -202,6 +204,46 @@ std::string GetModuleName(const void *address) {
   return {};
 }
 
+namespace {
+
+struct CodeAddressQuery {
+  uintptr_t address;
+  std::string result;
+};
+
+int FindCodeAddress(struct dl_phdr_info *info, std::size_t, void *data) {
+  auto *query = static_cast<CodeAddressQuery *>(data);
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const auto &ph = info->dlpi_phdr[i];
+    if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0) {
+      continue;
+    }
+    const uintptr_t start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+    if (query->address < start || query->address - start >= ph.p_memsz) {
+      continue;
+    }
+    const char *name = info->dlpi_name;
+    if (name == nullptr || name[0] == '\0') {
+      name = __progname != nullptr ? __progname : "<main>";
+    }
+    const char *slash = std::strrchr(name, '/');
+    char offset[32] = {};
+    std::snprintf(offset, sizeof(offset), "+0x%llx",
+                  static_cast<unsigned long long>(query->address - info->dlpi_addr));
+    query->result = std::string(slash != nullptr ? slash + 1 : name) + offset;
+    return 1;
+  }
+  return 0;
+}
+
+} // namespace
+
+std::string DescribeCodeAddress(uintptr_t address) {
+  CodeAddressQuery query = {address, {}};
+  dl_iterate_phdr(FindCodeAddress, &query);
+  return query.result;
+}
+
 bool ReadMemorySafe(const void *src, void *dst, std::size_t size) {
   if (src == nullptr || dst == nullptr || size == 0) {
     return false;
@@ -236,7 +278,12 @@ constexpr std::size_t kNumCrashSignals =
 CrashHandler g_crash_handler = nullptr;
 struct sigaction g_prev_crash_actions[kNumCrashSignals] = {};
 bool g_crash_signals_installed = false;
-std::atomic<bool> g_in_fatal_signal{false};
+std::atomic<uint64_t> g_fatal_thread{0};
+std::atomic<bool> g_crash_report_done{false};
+
+// Jump target of RunProtected and the thread that set it.
+sigjmp_buf g_protected_jump;
+std::atomic<uint64_t> g_protected_thread{0};
 
 // Dedicated 64 KB alternate signal stack so native stack-overflow SIGSEGVs
 // never double-fault on the exhausted thread guard page.
@@ -271,11 +318,76 @@ void ForwardToPreviousSignal(int sig, const struct sigaction *prev_action) {
   raise(sig);
 }
 
+constexpr unsigned int kCrashReportSeconds = 15;
+volatile sig_atomic_t g_fatal_signal = 0;
+uintptr_t g_fatal_address = 0;
+
+// Nothing here may allocate memory.
+void HandleCrashReportTimeout(int) {
+  const char *module = "?";
+  uintptr_t offset = g_fatal_address;
+  Dl_info info = {};
+  if (dladdr(reinterpret_cast<const void *>(g_fatal_address), &info) != 0 &&
+      info.dli_fname != nullptr) {
+    const char *slash = std::strrchr(info.dli_fname, '/');
+    module = slash != nullptr ? slash + 1 : info.dli_fname;
+    offset -= reinterpret_cast<uintptr_t>(info.dli_fbase);
+  }
+  char message[256] = {};
+  std::snprintf(message, sizeof(message),
+                "[debug] Server crashed with signal %d in %s+0x%llx. The report took too long "
+                "and was stopped (the crash left the memory allocator locked).\n",
+                static_cast<int>(g_fatal_signal), module,
+                static_cast<unsigned long long>(offset));
+  const ssize_t written = write(STDERR_FILENO, message, std::strlen(message));
+  (void)written;
+  _exit(128 + g_fatal_signal);
+}
+
+// A crash inside malloc leaves its lock taken, and the report would wait for it forever:
+// the server would hang instead of ending and being restarted.
+void StartCrashReportDeadline(int sig, void *ucontext_ptr) {
+  g_fatal_signal = sig;
+  if (ucontext_ptr != nullptr) {
+    const mcontext_t &mc = static_cast<const ucontext_t *>(ucontext_ptr)->uc_mcontext;
+#if defined(__x86_64__)
+    g_fatal_address = static_cast<uintptr_t>(mc.gregs[REG_RIP]);
+#else
+    g_fatal_address = static_cast<uintptr_t>(mc.gregs[REG_EIP]);
+#endif
+  }
+  struct sigaction action = {};
+  action.sa_handler = HandleCrashReportTimeout;
+  sigemptyset(&action.sa_mask);
+  sigaction(SIGALRM, &action, nullptr);
+  sigset_t alarm_signal;
+  sigemptyset(&alarm_signal);
+  sigaddset(&alarm_signal, SIGALRM);
+  pthread_sigmask(SIG_UNBLOCK, &alarm_signal, nullptr);
+  alarm(kCrashReportSeconds);
+}
+
 void HandleFatalSignal(int sig, siginfo_t *info, void *ucontext_ptr) {
-  if (!g_in_fatal_signal.exchange(true, std::memory_order_acq_rel) &&
-      g_crash_handler != nullptr) {
-    Context ctx(ucontext_ptr, info, FormatSignalInfo(sig, info), CurrentThreadId());
-    g_crash_handler(ctx);
+  const uint64_t thread = CurrentThreadId();
+  if (g_protected_thread.load(std::memory_order_acquire) == thread) {
+    siglongjmp(g_protected_jump, 1);
+  }
+
+  uint64_t first = 0;
+  if (g_fatal_thread.compare_exchange_strong(first, thread, std::memory_order_acq_rel)) {
+    if (g_crash_handler != nullptr) {
+      StartCrashReportDeadline(sig, ucontext_ptr);
+      Context ctx(ucontext_ptr, info, FormatSignalInfo(sig, info), thread);
+      g_crash_handler(ctx);
+      alarm(0);
+    }
+    g_crash_report_done.store(true, std::memory_order_release);
+  } else if (first != thread) {
+    // Another thread crashed first and is still writing its report. Ending the process
+    // now would lose it, so wait for up to 5 seconds.
+    for (int i = 0; i < 500 && !g_crash_report_done.load(std::memory_order_acquire); ++i) {
+      usleep(10000);
+    }
   }
   const struct sigaction *prev = nullptr;
   for (std::size_t i = 0; i < kNumCrashSignals; ++i) {
@@ -297,9 +409,35 @@ void HandleSIGINT(int sig, siginfo_t *info, void *ucontext_ptr) {
 
 } // namespace
 
+bool RunProtected(void (*fn)(void *), void *arg) {
+  if (sigsetjmp(g_protected_jump, 1) != 0) {
+    g_protected_thread.store(0, std::memory_order_release);
+    return false;
+  }
+  g_protected_thread.store(CurrentThreadId(), std::memory_order_release);
+
+  // Inside the crash handler the signal of the first crash is blocked, and Linux ends the
+  // process at once when a blocked signal of this kind happens again.
+  sigset_t crash_signals;
+  sigset_t previous;
+  sigemptyset(&crash_signals);
+  for (int sig : kCrashSignals) {
+    sigaddset(&crash_signals, sig);
+  }
+  pthread_sigmask(SIG_UNBLOCK, &crash_signals, &previous);
+  fn(arg);
+  pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+  g_protected_thread.store(0, std::memory_order_release);
+  return true;
+}
+
 void SetCrashHandler(CrashHandler handler) {
   g_crash_handler = handler;
   if (handler != nullptr && !g_crash_signals_installed) {
+    // The first backtrace() loads libgcc_s, which is not safe to do after a crash.
+    void *warm_up[1] = {};
+    backtrace(warm_up, 1);
+
     stack_t ss = {};
     ss.ss_sp = g_alt_signal_stack;
     ss.ss_size = sizeof(g_alt_signal_stack);

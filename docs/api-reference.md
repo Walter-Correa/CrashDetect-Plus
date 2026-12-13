@@ -82,12 +82,12 @@ public OnLongCallFinished(total_us, limit_us, const public_name[])
 ## 2. CrashDetect Plus Exclusive Natives (`CDPlus_*`)
 
 ### `CDPlus_GetVersion(version[] = "", size = sizeof(version))`
-Returns the packed integer version of the plugin (`0x010000` for `1.0.0`) and optionally writes the version string into `version`.
+Returns the packed integer version of the plugin (`0x010001` for `1.0.1`) and optionally writes the version string into `version`.
 
 * **Parameters:**
   * `version[]`: Output destination string (optional).
   * `size`: Buffer size in cells.
-* **Returns**: Packed integer version (`0x010000`).
+* **Returns**: Packed integer version (`0x010001`).
 * **Mini Example:**
 ```pawn
 new ver_str[16];

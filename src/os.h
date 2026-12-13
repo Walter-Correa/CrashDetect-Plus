@@ -137,6 +137,15 @@ void GetLoadedModules(std::vector<Module> &modules);
 std::string GetModuleName(const void *address);
 bool ReadMemorySafe(const void *src, void *dst, std::size_t size);
 
+// "module.so+0x1234" when the address is in the executable code of a loaded module,
+// otherwise an empty string.
+std::string DescribeCodeAddress(uintptr_t address);
+
+// Runs fn(arg) and returns false if it crashed. The crash handler uses it for the parts
+// of the report that read a possibly damaged stack or heap, so that a second crash only
+// costs that part. On Linux it needs the crash handler to be installed.
+bool RunProtected(void (*fn)(void *), void *arg);
+
 void SetCrashHandler(CrashHandler handler);
 void SetInterruptHandler(InterruptHandler handler);
 

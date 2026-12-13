@@ -1515,6 +1515,63 @@ int CrashDetect::OnAddressNaughtRequest(int option) {
   return AMX_ERR_NONE;
 }
 
+namespace {
+
+// Runs one part of the crash report. A second crash inside it is contained.
+template <typename Fn>
+bool RunReportStep(Fn fn) {
+  return os::RunProtected([](void *arg) { (*static_cast<Fn *>(arg))(); }, &fn);
+}
+
+uintptr_t FaultInstructionPointer(const os::Context &context) {
+  const os::Context::Registers r = context.GetRegisters();
+#if defined(_M_X64) || defined(__x86_64__)
+  return static_cast<uintptr_t>(r.rip);
+#else
+  return static_cast<uintptr_t>(r.eip);
+#endif
+}
+
+std::string DescribeFaultLocation(const os::Context &context) {
+  const uintptr_t address = FaultInstructionPointer(context);
+  if (address == 0 && context.native_context() == nullptr) {
+    return {};
+  }
+  const std::string code = os::DescribeCodeAddress(address);
+  char buf[64] = {};
+  std::snprintf(buf, sizeof(buf), "Fault location: 0x%0*llX ",
+                static_cast<int>(sizeof(void *) * 2),
+                static_cast<unsigned long long>(address));
+  return buf + (code.empty() ? std::string("(outside the code of every loaded module)")
+                             : "in " + code);
+}
+
+// Looks for return addresses in the raw stack of the thread. The list can have leftovers
+// of older calls, but it names the modules involved when the normal backtrace can't.
+void PrintPossibleCallers(std::ostream &stream, const os::Context &context) {
+  constexpr unsigned int kMaxWords = 2048;
+  constexpr int kMaxCallers = 24;
+  const uintptr_t sp = context.StackPointer();
+  int count = 0;
+  for (unsigned int i = 0; sp != 0 && i < kMaxWords && count < kMaxCallers; ++i) {
+    uintptr_t word = 0;
+    if (!os::ReadMemorySafe(reinterpret_cast<const void *>(sp + i * sizeof(word)),
+                            &word, sizeof(word))) {
+      break;
+    }
+    const std::string code = os::DescribeCodeAddress(word);
+    if (code.empty()) {
+      continue;
+    }
+    if (count++ == 0) {
+      stream << "Possible callers (found in the stack, newest first):";
+    }
+    stream << "\n" << code;
+  }
+}
+
+} // namespace
+
 // static
 void CrashDetect::OnCrash(const os::Context &context) {
   if (g_in_on_crash.exchange(true, std::memory_order_acq_rel)) {
@@ -1567,56 +1624,24 @@ void CrashDetect::OnCrash(const os::Context &context) {
     LogDebugPrint("Crash reason: %s", context.crash_description().c_str());
   }
 
-  std::string dmp_path = minidump::WriteCrashMinidump(context, crash_base_name);
-  if (!dmp_path.empty()) {
-    LogDebugPrint("Minidump saved to %s", dmp_path.c_str());
+  std::string fault_location;
+  RunReportStep([&] { fault_location = DescribeFaultLocation(context); });
+  if (!fault_location.empty()) {
+    LogDebugPrint("%s", fault_location.c_str());
   }
 
+  std::string dmp_path;
   std::stringstream amx_bt;
-  if (on_amx_thread) {
-    PrintAMXBacktrace(amx_bt);
-    if (!amx_bt.str().empty()) {
-      PrintStream(LogDebugPrint, amx_bt);
-    }
-  }
-
   std::stringstream mem_stream;
-  if (instance != nullptr) {
-    MemoryStats ms = instance->GetMemoryStats();
-    mem_stream << "AMX memory (" << instance->amx_name_ << "): heap="
-               << ms.heap_used << "B (peak " << ms.peak_heap_used
-               << "B), stack=" << ms.stack_used << "B (peak "
-               << ms.peak_stack_used << "B), free=" << ms.free_space
-               << "B / total=" << ms.total_space << "B";
-    LogDebugPrint("%s", mem_stream.str().c_str());
-  }
-
   std::stringstream native_bt;
-  PrintNativeBacktrace(native_bt, context);
-  if (!native_bt.str().empty()) {
-    PrintStream(LogDebugPrint, native_bt);
-  }
-
+  std::stringstream callers_stream;
   std::stringstream regs_stream;
-  PrintRegisters(regs_stream, context);
-  if (!regs_stream.str().empty()) {
-    PrintStream(LogDebugPrint, regs_stream);
-  }
-
   std::stringstream stack_stream;
-  PrintStack(stack_stream, context);
-  if (!stack_stream.str().empty()) {
-    PrintStream(LogDebugPrint, stack_stream);
-  }
-
   std::stringstream mods_stream;
-  PrintLoadedModules(mods_stream);
-  if (!mods_stream.str().empty()) {
-    PrintStream(LogDebugPrint, mods_stream);
-  }
-
-  std::string saved_report_path;
-  if (Options::shared().save_crash_report()) {
+  const auto save_report = [&]() -> std::string {
+    if (!Options::shared().save_crash_report()) {
+      return {};
+    }
     std::ostringstream report;
     report << "============================================================\n"
            << "CrashDetect Plus v" CRASHDETECT_PLUS_VERSION_STRING " Crash Report\n"
@@ -1625,6 +1650,9 @@ void CrashDetect::OnCrash(const os::Context &context) {
            << "Headline: " << headline << "\n";
     if (!context.crash_description().empty()) {
       report << "Crash reason: " << context.crash_description() << "\n";
+    }
+    if (!fault_location.empty()) {
+      report << fault_location << "\n";
     }
     if (!dmp_path.empty()) {
       report << "Minidump: " << dmp_path << "\n";
@@ -1638,6 +1666,9 @@ void CrashDetect::OnCrash(const os::Context &context) {
     if (!native_bt.str().empty()) {
       report << "\n" << native_bt.str() << "\n";
     }
+    if (!callers_stream.str().empty()) {
+      report << "\n" << callers_stream.str() << "\n";
+    }
     if (!regs_stream.str().empty()) {
       report << "\n" << regs_stream.str() << "\n";
     }
@@ -1647,10 +1678,69 @@ void CrashDetect::OnCrash(const os::Context &context) {
     if (!mods_stream.str().empty()) {
       report << "\n" << mods_stream.str() << "\n";
     }
-    saved_report_path = WriteReportFileToDisk(report.str(), /*is_snapshot=*/false, crash_base_name);
-    if (!saved_report_path.empty()) {
-      LogDebugPrint("Crash report saved to %s", saved_report_path.c_str());
+    return WriteReportFileToDisk(report.str(), /*is_snapshot=*/false, crash_base_name);
+  };
+
+  // Saved right away with what can't fail, and written again when the rest is ready.
+  PrintRegisters(regs_stream, context);
+  RunReportStep([&] { PrintLoadedModules(mods_stream); });
+  save_report();
+
+  RunReportStep([&] { dmp_path = minidump::WriteCrashMinidump(context, crash_base_name); });
+  if (!dmp_path.empty()) {
+    LogDebugPrint("Minidump saved to %s", dmp_path.c_str());
+  }
+
+  if (on_amx_thread) {
+    RunReportStep([&] { PrintAMXBacktrace(amx_bt); });
+    if (!amx_bt.str().empty()) {
+      PrintStream(LogDebugPrint, amx_bt);
     }
+  }
+
+  if (instance != nullptr) {
+    MemoryStats ms = instance->GetMemoryStats();
+    mem_stream << "AMX memory (" << instance->amx_name_ << "): heap="
+               << ms.heap_used << "B (peak " << ms.peak_heap_used
+               << "B), stack=" << ms.stack_used << "B (peak "
+               << ms.peak_stack_used << "B), free=" << ms.free_space
+               << "B / total=" << ms.total_space << "B";
+    LogDebugPrint("%s", mem_stream.str().c_str());
+  }
+
+  const bool backtrace_ok = RunReportStep([&] { PrintNativeBacktrace(native_bt, context); });
+  if (!backtrace_ok) {
+    native_bt.str({});
+    native_bt.clear();
+    native_bt << "Native backtrace: not available (the stack of this thread can't be followed)";
+  }
+  if (!native_bt.str().empty()) {
+    PrintStream(LogDebugPrint, native_bt);
+  }
+
+  if (!backtrace_ok || os::DescribeCodeAddress(FaultInstructionPointer(context)).empty()) {
+    RunReportStep([&] { PrintPossibleCallers(callers_stream, context); });
+    if (!callers_stream.str().empty()) {
+      PrintStream(LogDebugPrint, callers_stream);
+    }
+  }
+
+  if (!regs_stream.str().empty()) {
+    PrintStream(LogDebugPrint, regs_stream);
+  }
+
+  RunReportStep([&] { PrintStack(stack_stream, context); });
+  if (!stack_stream.str().empty()) {
+    PrintStream(LogDebugPrint, stack_stream);
+  }
+
+  if (!mods_stream.str().empty()) {
+    PrintStream(LogDebugPrint, mods_stream);
+  }
+
+  const std::string saved_report_path = save_report();
+  if (!saved_report_path.empty()) {
+    LogDebugPrint("Crash report saved to %s", saved_report_path.c_str());
   }
 
   g_in_on_crash.store(false, std::memory_order_release);
@@ -2058,7 +2148,7 @@ void CrashDetect::PrintStack(std::ostream &stream, const os::Context &context) {
     stream << buf;
   }
 #else
-  for (unsigned int offset = 0; offset < 1024; offset += 32) {
+  for (unsigned int offset = 0; offset < 512; offset += 16) {
     uint32_t words[4] = {};
     const auto *src = reinterpret_cast<const void *>(sp + offset);
     if (!os::ReadMemorySafe(src, words, sizeof(words))) {

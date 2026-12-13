@@ -114,7 +114,7 @@ Below is a dedicated breakdown for every single setting supported by CrashDetect
 ---
 
 ### 7. `save_crash_report`
-* **What it does**: Generates a human-readable, permanent text log file (`crashdetect-YYYYMMDD-HHMMSS-PID.log`) inside `minidump_dir` on **both Windows and Linux**. Contains CPU registers, AMX memory watermarks, symbolic AMX backtrace, and native C++ backtrace.
+* **What it does**: Generates a human-readable, permanent text log file (`crashdetect-YYYYMMDD-HHMMSS-PID.log`) inside `minidump_dir` on **both Windows and Linux**. Contains the module and offset of the crash, CPU registers, AMX memory watermarks, symbolic AMX backtrace, and native C++ backtrace.
 * **Type**: `boolean`
 * **Default**: `true`
 * **Accepted Values**: `true`, `false`, `1`, `0`

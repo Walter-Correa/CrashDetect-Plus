@@ -1,7 +1,7 @@
 {
   "user": "Walter-Correa",
   "repo": "CrashDetect-Plus",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "include_path": ".",
   "entry": "crashdetect_example.pwn",
   "output": "gamemodes/crashdetect_example.amx",

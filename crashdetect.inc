@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  *
- * CrashDetect Plus v1.0.0 - Pawn Scripting Include (crashdetect.inc)
+ * CrashDetect Plus v1.0.1 - Pawn Scripting Include (crashdetect.inc)
  *
  * 100% backwards-compatible replacement for Zeex / Y-Less crashdetect,
  * extended with CrashDetect Plus zero-overhead telemetry, heap integrity,
@@ -23,9 +23,9 @@
 
 #define CRASHDETECT_PLUS_VERSION_MAJOR (1)
 #define CRASHDETECT_PLUS_VERSION_MINOR (0)
-#define CRASHDETECT_PLUS_VERSION_PATCH (0)
-#define CRASHDETECT_PLUS_VERSION       (0x010000)
-#define CRASHDETECT_PLUS_VERSION_STRING "1.0.0"
+#define CRASHDETECT_PLUS_VERSION_PATCH (1)
+#define CRASHDETECT_PLUS_VERSION       (0x010001)
+#define CRASHDETECT_PLUS_VERSION_STRING "1.0.1"
 
 #define CRASHDETECT_VERSION_MAJOR      CRASHDETECT_PLUS_VERSION_MAJOR
 #define CRASHDETECT_VERSION_MINOR      CRASHDETECT_PLUS_VERSION_MINOR
@@ -104,8 +104,8 @@ forward OnLongCallDetected(time_us, const func_name[]);
 forward OnLongCallFinished(total_us, limit_us, const public_name[]);
 
 /**
- * Returns the packed integer version (`0x010000` for `1.0.0`) and optionally writes
- * the semantic version string (e.g. `"1.0.0"`) into `version`.
+ * Returns the packed integer version (`0x010001` for `1.0.1`) and optionally writes
+ * the semantic version string (e.g. `"1.0.1"`) into `version`.
  */
 native CDPlus_GetVersion(version[] = "", size = sizeof(version));
 

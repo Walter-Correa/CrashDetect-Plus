@@ -26,6 +26,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <amx/amx.h>
 #include <amx/amxaux.h>
 #include <amx/amxdbg.h>
@@ -2510,9 +2514,132 @@ void TestCallSiteFrameAndInside() {
   CrashDetect::PluginLoad();
 }
 
+// ============================================================================
+// Crash reports of background threads (runs this program again as a child)
+// ============================================================================
+void CallInvalidAddress() {
+  volatile uintptr_t address = 0x10;
+  reinterpret_cast<void (*)()>(static_cast<uintptr_t>(address))();
+}
+
+void WriteToInvalidAddress() {
+  volatile uintptr_t address = 0x20;
+  *reinterpret_cast<volatile int *>(static_cast<uintptr_t>(address)) = 1;
+}
+
+int RunCrashChild(const std::string &mode, const std::string &dir) {
+#ifdef _WIN32
+  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
+  Options::shared().set_minidump_dir(dir);
+  Options::shared().set_generate_minidump(false);
+  os::SetCrashHandler(&CrashDetect::OnCrash);
+  if (mode == "call") {
+    std::thread(CallInvalidAddress).join();
+  } else if (mode == "write") {
+    std::thread(WriteToInvalidAddress).join();
+  } else {
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+      threads.emplace_back(CallInvalidAddress);
+    }
+    for (std::thread &t : threads) {
+      t.join();
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+std::string CrashChildReport(const std::string &program, const std::string &mode) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() /
+                       ("cdplus_crash_" + mode + "_" + std::to_string(os::CurrentProcessId()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir, ec);
+  std::string command = "\"" + program + "\" --crash-child " + mode + " \"" + dir.string() + "\"";
+#ifdef _WIN32
+  command = "\"" + command + " >nul 2>nul\"";
+#else
+  command += " >/dev/null 2>&1";
+#endif
+  CHECK(std::system(command.c_str()) != 0);
+
+  std::string report;
+  int reports = 0;
+  for (const auto &entry : fs::directory_iterator(dir, ec)) {
+    if (entry.path().extension() == ".log") {
+      ++reports;
+      std::FILE *fp = fileutils::OpenUtf8File(fileutils::PathToUtf8(entry.path()), "rb");
+      if (fp != nullptr) {
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+          report.append(buf, n);
+        }
+        std::fclose(fp);
+      }
+    }
+  }
+  CHECK(reports == 1);
+  fs::remove_all(dir, ec);
+  return report;
+}
+
+void TestCrashReportOfBackgroundThread(const std::string &program) {
+  const auto has = [](const std::string &text, const char *needle) {
+    return text.find(needle) != std::string::npos;
+  };
+  const std::string own_code =
+      os::DescribeCodeAddress(reinterpret_cast<uintptr_t>(&CallInvalidAddress));
+  CHECK(has(own_code, "crashdetect_plus_tests"));
+  CHECK(has(own_code, "+0x"));
+  int on_the_stack = 0;
+  CHECK(os::DescribeCodeAddress(reinterpret_cast<uintptr_t>(&on_the_stack)).empty());
+  CHECK(os::DescribeCodeAddress(0x10).empty());
+
+  // A call through a bad pointer: the stack can't be followed from that address.
+  const std::string call = CrashChildReport(program, "call");
+  CHECK(has(call, "Fault location: 0x"));
+  CHECK(has(call, "(outside the code of every loaded module)"));
+  CHECK(has(call, "Native backtrace:"));
+  CHECK(has(call, "Possible callers"));
+  CHECK(has(call, "crashdetect_plus_tests"));
+  CHECK(has(call, "Registers:"));
+  CHECK(has(call, "Stack:"));
+  CHECK(has(call, "Loaded modules:"));
+
+  // A normal crash names the module directly.
+  const std::string write = CrashChildReport(program, "write");
+  CHECK(has(write, " in crashdetect_plus_tests"));
+  CHECK(!has(write, "Possible callers"));
+  CHECK(has(write, "Loaded modules:"));
+
+  // Several threads crash at the same time: the first report has to be complete.
+  const std::string many = CrashChildReport(program, "many");
+  CHECK(has(many, "Loaded modules:"));
+}
+
+void TestRunProtected() {
+  os::SetCrashHandler(&CrashDetect::OnCrash);
+  int runs = 0;
+  CHECK(os::RunProtected([](void *arg) { ++*static_cast<int *>(arg); }, &runs));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(!os::RunProtected([](void *) { WriteToInvalidAddress(); }, nullptr));
+    CHECK(!os::RunProtected([](void *) { CallInvalidAddress(); }, nullptr));
+  }
+  CHECK(os::RunProtected([](void *arg) { ++*static_cast<int *>(arg); }, &runs));
+  CHECK(runs == 2);
+  os::SetCrashHandler(nullptr);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 4 && std::string_view(argv[1]) == "--crash-child") {
+    return RunCrashChild(argv[2], argv[3]);
+  }
+
   SetLogPrintfSink(&CaptureLogSink);
 
   std::cout << "====================================================================\n";
@@ -2535,6 +2662,8 @@ int main() {
   TestLongCallTimeDynamicLimitChanges();
   TestNestedScriptLongCall();
   TestCallSiteFrameAndInside();
+  TestRunProtected();
+  TestCrashReportOfBackgroundThread(std::filesystem::absolute(argv[0]).string());
 
   CrashDetect::PluginUnload();
   SetLogPrintfSink(nullptr);

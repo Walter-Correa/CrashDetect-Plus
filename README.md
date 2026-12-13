@@ -173,6 +173,14 @@ ctest --output-on-failure
 <details>
 <summary>Show the version history</summary>
 
+### 1.0.1 — 13/12/2026
+- Linux: fixed a crash when an open.mp server was closed with the component loaded (exit code 139). `OnGameModeExit` and `OnFilterScriptExit` did not run in that case, and now they always do.
+- Linux: the crash report is no longer lost when the stack of the crashed thread can't be read, for example after a call to an invalid address. The server used to end in the middle of the report, without saving the file.
+- Linux: a crash inside the memory allocator could leave the server frozen while it wrote the report. It now ends after 15 seconds at most, so it can be restarted.
+- Windows and Linux: when several threads crash at the same time, the first report is completed before the server ends.
+- Crash reports now have a `Fault location` line with the module and offset of the crash, and a list of possible callers when the crash address is outside every module.
+- 32-bit: the stack section of the crash report showed only half of the stack.
+
 ### 1.0.0 — 07/11/2026
 - Initial production release of **CrashDetect Plus**:
   - Dual-stack architecture supporting native **open.mp Component SDK** (`components/crashdetect.{dll,so}`) and classic **SA-MP Plugin** (`plugins/crashdetect.{dll,so}`).
